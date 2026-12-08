@@ -44,7 +44,7 @@ from pydantic import (
     model_validator,
 )
 
-from ..core.types import APIType
+from ..core.types import APIType, TokenCountSource
 from ..endpoint_client.config import HTTPClientConfig
 from ..exceptions import CLIError
 from ..utils import WithUpdatesMixin
@@ -143,6 +143,7 @@ class ScorerMethod(str, Enum):
     BFCL_V4 = "bfcl_v4"
     LEGACY_MLPERF_DEEPSEEK_R1 = "legacy_mlperf_deepseek_r1"
     SWE_BENCH = "swe_bench_scorer"
+    WER = "wer"
 
 
 # Audit configuration; runnable test registry lives in compliance/.
@@ -318,7 +319,7 @@ class ModelParams(BaseModel):
         str | None,
         cyclopts.Parameter(
             alias="--tokenizer",
-            help="HF repo ID or local path for the tokenizer. Overrides model name for client-side token metrics (ISL/OSL/TPOT).",
+            help="HF repo ID or local path for the tokenizer. Overrides model name for client-side token counting: every token metric when the primary basis is client, the client-basis ISL/OSL/TPOT blocks beside them otherwise.",
         ),
     ] = None
 
@@ -1016,6 +1017,24 @@ class Settings(WithUpdatesMixin, BaseModel):
         True,
         description="Collect input sequence length (ISL) metrics (default: true).",
     )
+    token_count_source: Annotated[
+        TokenCountSource,
+        cyclopts.Parameter(
+            alias="--token-count-source",
+            help=(
+                "Primary basis for ISL/OSL/TPS/TPOT: "
+                "server (endpoint usage) or client (tokenizer). "
+                "The other basis is reported beside it"
+            ),
+        ),
+    ] = Field(
+        TokenCountSource.CLIENT,
+        description=(
+            "Primary token-count basis for ISL/OSL/TPS/TPOT: server = the "
+            "endpoint's per-request usage, client = the local tokenizer. The "
+            "other basis is reported beside it under a `_<basis>` suffix."
+        ),
+    )
 
     @model_validator(mode="after")
     def _min_issue_duration_requires_qps(self) -> Self:
@@ -1067,7 +1086,11 @@ class EndpointConfig(BaseModel):
     api_type: Annotated[
         APIType,
         cyclopts.Parameter(
-            alias="--api-type", help="API type: openai, sglang, or videogen"
+            alias="--api-type",
+            help=(
+                "API type: openai, openai_completions, openai_transcriptions, "
+                "sglang, or videogen"
+            ),
         ),
     ] = APIType.OPENAI
 
@@ -1169,11 +1192,23 @@ class BenchmarkConfig(WithUpdatesMixin, BaseModel):
             self.benchmark_mode if self.type == TestType.SUBMISSION else self.type
         )
 
+        # Streaming is a property of the api_type as well as the test type: AUTO
+        # must not resolve to ON for a protocol with no SSE mode.
+        api_type = self.endpoint_config.api_type
         if self.model_params.streaming == StreamingMode.AUTO:
             mp_updates["streaming"] = (
                 StreamingMode.OFF
-                if effective_mode in (TestType.OFFLINE,)
+                if not api_type.supports_streaming
+                or effective_mode in (TestType.OFFLINE,)
                 else StreamingMode.ON
+            )
+        elif (
+            not api_type.supports_streaming
+            and self.model_params.streaming == StreamingMode.ON
+        ):
+            raise ValueError(
+                f"endpoint_config.api_type={api_type.value} has no streaming "
+                "mode; set model_params.streaming to 'off' or leave it 'auto'"
             )
 
         if not self.model_params.name and self.submission_ref:
@@ -1188,6 +1223,23 @@ class BenchmarkConfig(WithUpdatesMixin, BaseModel):
 
         if not self.model_params.name:
             raise ValueError("Required: --model-params.name [--model]")
+
+        if not api_type.has_text_prompt:
+            # No prompt means no ISL to measure, and the aggregator would
+            # register a series that can only stay empty. Derived rather than
+            # demanded of the user, since metrics_isl defaults to True.
+            if self.settings.metrics_isl:
+                object.__setattr__(
+                    self,
+                    "settings",
+                    self.settings.model_copy(update={"metrics_isl": False}),
+                )
+            if self.settings.warmup.salt:
+                raise ValueError(
+                    f"settings.warmup.salt is not supported with "
+                    f"endpoint_config.api_type={api_type.value}: the request "
+                    "carries no text prompt to salt"
+                )
 
         uses_swe_bench = any(
             dataset.accuracy_config is not None

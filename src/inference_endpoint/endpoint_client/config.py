@@ -64,6 +64,7 @@ def _endpoint_destination(url: str) -> tuple[str | None, int]:
 ADAPTER_MAP = {
     APIType.OPENAI: "inference_endpoint.openai.openai_msgspec_adapter.OpenAIMsgspecAdapter",
     APIType.OPENAI_COMPLETIONS: "inference_endpoint.openai.completions_adapter.OpenAITextCompletionsAdapter",
+    APIType.OPENAI_TRANSCRIPTIONS: "inference_endpoint.openai.transcriptions_adapter.OpenAITranscriptionsAdapter",
     APIType.SGLANG: "inference_endpoint.sglang.adapter.SGLangGenerateAdapter",
     APIType.VIDEOGEN: "inference_endpoint.videogen.adapter.VideoGenAdapter",
 }
@@ -71,6 +72,7 @@ ADAPTER_MAP = {
 ACCUMULATOR_MAP = {
     APIType.OPENAI: "inference_endpoint.openai.accumulator.OpenAISSEAccumulator",
     APIType.OPENAI_COMPLETIONS: "inference_endpoint.openai.accumulator.OpenAISSEAccumulator",
+    APIType.OPENAI_TRANSCRIPTIONS: "inference_endpoint.endpoint_client.accumulator_protocol.NonStreamingAccumulator",
     APIType.SGLANG: "inference_endpoint.sglang.accumulator.SGLangSSEAccumulator",
     APIType.VIDEOGEN: "inference_endpoint.videogen.adapter.VideoGenAccumulator",
 }
@@ -185,6 +187,24 @@ class HTTPClientConfig(WithUpdatesMixin, BaseModel):
     #   - At end of stream, QueryResult is returned with the entire response content
     stream_all_chunks: bool = Field(
         False, description="Stream all chunks to main thread (caution: perf overhead)"
+    )
+
+    # Streaming OpenAI chat/completions requests ask for the final usage frame
+    # (stream_options.include_usage) so server-reported token counts can be
+    # recorded, on either token-count basis. Turn off for endpoints that reject
+    # stream_options: they fail every streaming request while it is on.
+    stream_include_usage: Annotated[
+        bool,
+        cyclopts.Parameter(
+            alias="--stream-include-usage",
+            help="Ask streaming OpenAI requests for server token usage",
+        ),
+    ] = Field(
+        True,
+        description=(
+            "Request stream_options.include_usage on streaming OpenAI requests "
+            "(disable if the endpoint rejects it)"
+        ),
     )
 
     # Worker lifecycle timeouts

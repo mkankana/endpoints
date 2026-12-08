@@ -63,6 +63,30 @@ except RuntimeError:  # pragma: no cover
     # Already set, which is fine (likely in tests or when importing multiple times)
     pass
 
+# Streaming single-choice requests in a run all carry the same stream_options,
+# so an endpoint that rejects it rejects them all; one hint per worker process
+# is enough. A module flag because each worker process holds exactly one Worker.
+_stream_options_hint_logged = False
+
+
+def _is_stream_options_rejection(
+    status_code: int, body: bytes, streaming: bool
+) -> bool:
+    """Whether an error response reads as the endpoint refusing ``stream_options``."""
+    return streaming and 400 <= status_code < 500 and b"stream_options" in body
+
+
+def _log_stream_options_hint(status_code: int) -> None:
+    global _stream_options_hint_logged
+    _stream_options_hint_logged = True
+    logger.warning(
+        "Endpoint rejected a streaming request that names stream_options "
+        "(HTTP %d). If it cannot report usage on streams, rerun with "
+        "--no-stream-include-usage (YAML: settings.client.stream_include_usage: "
+        "false).",
+        status_code,
+    )
+
 
 def worker_main(
     worker_id: int,
@@ -184,6 +208,7 @@ class Worker:
         assert self.http_config.accumulator is not None
         self._adapter: type[HttpRequestAdapter] = self.http_config.adapter
         self._accumulator: type[SSEAccumulatorProtocol] = self.http_config.accumulator
+        self._stream_include_usage = self.http_config.stream_include_usage
 
     async def run(self) -> None:
         """Main worker loop - pull requests, execute, push responses."""
@@ -198,7 +223,10 @@ class Worker:
 
             # Initialize HTTP template from URL components
             self._http_template = HttpRequestTemplate.from_url(
-                self._host, self._port, self._path
+                self._host,
+                self._port,
+                self._path,
+                content_type=self._adapter.CONTENT_TYPE,
             )
             if self.http_config.api_key:
                 self._http_template.cache_headers(
@@ -312,8 +340,21 @@ class Worker:
                     if query is None:
                         break
 
-                    # Prepare and fire request
-                    req = self._prepare_request(query)
+                    # Prepare and fire request. Encoding can fail on the
+                    # query itself (an adapter that reads a file named by the
+                    # row, a value the adapter rejects); without this the
+                    # sample would get neither an error nor a completion and
+                    # the session would wait on it until the run deadline.
+                    try:
+                        req = self._prepare_request(query)
+                    except Exception as e:
+                        await self._handle_error(query.id, e)
+                        logger.error(
+                            f"Request {query.id} failed to encode: "
+                            f"{type(e).__name__}: {e}"
+                        )
+                        continue
+
                     if not await self._fire_request(req):
                         continue
 
@@ -335,7 +376,9 @@ class Worker:
     def _prepare_request(self, query: Query) -> InFlightRequest:
         """Build InFlightRequest with serialized HTTP bytes."""
         # Encode Query into HTTP payload bytes using adapter
-        body_bytes = self._adapter.encode_query(query)
+        body_bytes = self._adapter.encode_query(
+            query, include_usage=self._stream_include_usage
+        )
         is_streaming = query.data.get("stream", False)
 
         # Build complete HTTP request bytes
@@ -395,6 +438,14 @@ class Worker:
             if status_code != 200:
                 error_body = await conn.protocol.read_body()
                 self._pool.release(conn)
+                if (
+                    not _stream_options_hint_logged
+                    and self._stream_include_usage
+                    and _is_stream_options_rejection(
+                        status_code, error_body, req.is_streaming
+                    )
+                ):
+                    _log_stream_options_hint(status_code)
                 await self._handle_error(
                     req.query_id,
                     f"HTTP {status_code}: {error_body.decode('utf-8', errors='replace')}",
